@@ -98,6 +98,15 @@ int duplicates_removed_level_3 = 0;
 int redundant_removed = 0;
 bool is_processing{true};
 bool optimize_debug{false};
+
+// Fast hash of a vector<string> for O(1) comparison in stage 3
+static inline size_t hash_string_vector(const std::vector<std::string>& v) {
+    size_t h = v.size();
+    for (const auto& s : v) {
+        h ^= std::hash<std::string>{}(s) + 0x9e3779b9 + (h << 6) + (h >> 2);
+    }
+    return h;
+}
 std::string optimize_debug_file;
 std::vector<std::string> invalid_lines;
 
@@ -322,13 +331,15 @@ void process_stage2_thread(const std::vector<std::string>& test_words) {
             // Create PowerSet, short-circuited: only subsets that drop at most
             // max_removed_ops operations are tested. Removing 1-5 ops covers the
             // common same-op cases at a fraction of the cost of all 2^n subsets.
-            double pow_set_size = pow(2, rule_set_pair.second.size());
+            const int n = static_cast<int>(rule_set_pair.second.size());
+            double pow_set_size = pow(2, n);
             int counter, j;
             const int max_removed_ops = 5;
             bool found_new = false;
 
             // Get original rule output to compare against powerset output
             std::vector<std::string> original_rule_output;
+            original_rule_output.reserve(test_words.size());
             for (const std::string &test_word: test_words) {
                 std::string new_plain{test_word};
                 Rule::Context ctx;
@@ -342,78 +353,88 @@ void process_stage2_thread(const std::vector<std::string>& test_words) {
             }
             // End fetching original rule output
 
+            // Pre-check: does the rule set contain any multi-char case-3 rule_value_1? If so, never modify.
+            bool can_modify = true;
+            for (const Rule &rule_item: rule_set_pair.second) {
+                if (Rule::rule_identify(rule_item.rule) == 3 && rule_item.rule_value_1.size() > 1) {
+                    can_modify = false;
+                    break;
+                }
+            }
+
+            std::vector<int> subset_indices;
+            subset_indices.reserve(n);
             for (counter = 0; counter < pow_set_size; counter++) {
-                int removed_ops = 0;
-                for (j = 0; j < (int)rule_set_pair.second.size(); j++) {
-                    if (!(counter & (1 << j))) removed_ops++;
-                }
+                int removed_ops = n - __builtin_popcount(static_cast<unsigned>(counter));
                 if (removed_ops > max_removed_ops) continue; // short-circuit: skip deep subsets
-                std::vector<Rule> rule_power_set_item;
-                for (j = 0; j < (int)rule_set_pair.second.size(); j++) {
+                subset_indices.clear();
+                for (j = 0; j < n; j++) {
                     if (counter & (1 << j))
-                        rule_power_set_item.emplace_back(rule_set_pair.second[j]);
+                        subset_indices.push_back(j);
                 }
-                if(rule_power_set_item.size() > 1 && rule_power_set_item.size() < rule_set_pair.second.size()) {
-                    // start testing
-                    std::vector<std::string> powerset_item_output;
+                if(subset_indices.size() > 1 && subset_indices.size() < static_cast<size_t>(n)) {
+                    // start testing — early exit on first output mismatch
+                    bool match = true;
+                    size_t orig_idx = 0;
                     for (const std::string &test_word: test_words) {
                         std::string new_plain{test_word};
                         Rule::Context ctx;
-                        for (Rule &rule_item: rule_power_set_item) {
-                            rule_item.process(new_plain, ctx);
+                        for (int idx : subset_indices) {
+                            rule_set_pair.second[idx].process(new_plain, ctx);
                         }
                         if (test_word != new_plain && !new_plain.empty()) {
-                            powerset_item_output.push_back(std::move(new_plain));
+                            if (orig_idx >= original_rule_output.size() ||
+                                original_rule_output[orig_idx] != new_plain) {
+                                match = false;
+                                break; // early exit: outputs differ
+                            }
+                            orig_idx++;
                         }
                     }
-                    if (original_rule_output == powerset_item_output) {
-                        // Do not modify if the rule_value_1 is greater than 1 char due to test-set not covering those cases.
-                        bool modify = true;
-                        for (const Rule &rule_item: rule_set_pair.second) {
-                            if (Rule::rule_identify(rule_item.rule) == 3 && rule_item.rule_value_1.size() > 1) {
-                                modify = false;
-                            }
+                    if (match && orig_idx == original_rule_output.size() && can_modify) {
+                        // Materialize the Rule vector only on match
+                        std::vector<Rule> rule_power_set_item;
+                        rule_power_set_item.reserve(subset_indices.size());
+                        for (int idx : subset_indices) {
+                            rule_power_set_item.push_back(rule_set_pair.second[idx]);
                         }
-
-                        if (modify) {
-                            found_new = true;
-                            std::unique_lock<std::mutex> new_lock(result_rule_mutex); // Lock
-                            if(optimize_debug && !optimize_debug_file.empty()) {
-                                std::string debug_file_output_buffer = "Before:\t";
-                                for (Rule rule: rule_set_pair.second) {
-                                    debug_file_output_buffer.append(rule.print(2));
-                                    debug_file_output_buffer += '\t';
-                                }
-                                debug_file_output_buffer += '\n';
-                                debug_file_output_buffer += "After:\t";
-                                for (Rule rule: rule_power_set_item) {
-                                    debug_file_output_buffer.append(rule.print(2));
-                                    debug_file_output_buffer += '\t';
-                                }
-                                debug_file_output_buffer += '\n';
-                                debug_file_log(optimize_debug_file, debug_file_output_buffer);
-                            } else if(optimize_debug) {
-                                std::cerr << "Before:\t";
-                                for (Rule rule: rule_set_pair.second) {
-                                    rule.print(1);
-                                    std::cerr << '\t';
-                                }
-
-                                std::cerr << std::endl;
-                                std::cerr << "After:\t";
-                                for (Rule rule: rule_power_set_item) {
-                                    rule.print(1);
-                                    std::cerr << '\t';
-                                }
-                                std::cerr << std::endl;
+                        found_new = true;
+                        std::unique_lock<std::mutex> new_lock(result_rule_mutex); // Lock
+                        if(optimize_debug && !optimize_debug_file.empty()) {
+                            std::string debug_file_output_buffer = "Before:\t";
+                            for (Rule rule: rule_set_pair.second) {
+                                debug_file_output_buffer.append(rule.print(2));
+                                debug_file_output_buffer += '\t';
                             }
-                            // Add improved / optimized rule
-                            std::pair<unsigned long, std::vector<Rule>> improved_pair (rule_set_pair.first, std::move(rule_power_set_item));
-                            good_rule_objects.push_back(improved_pair);
-                            improvement_counter_level_2++;
-                            new_lock.unlock(); // Unlock
-                            break;
+                            debug_file_output_buffer += '\n';
+                            debug_file_output_buffer += "After:\t";
+                            for (Rule rule: rule_power_set_item) {
+                                debug_file_output_buffer.append(rule.print(2));
+                                debug_file_output_buffer += '\t';
+                            }
+                            debug_file_output_buffer += '\n';
+                            debug_file_log(optimize_debug_file, debug_file_output_buffer);
+                        } else if(optimize_debug) {
+                            std::cerr << "Before:\t";
+                            for (Rule rule: rule_set_pair.second) {
+                                rule.print(1);
+                                std::cerr << '\t';
+                            }
+
+                            std::cerr << std::endl;
+                            std::cerr << "After:\t";
+                            for (Rule rule: rule_power_set_item) {
+                                rule.print(1);
+                                std::cerr << '\t';
+                            }
+                            std::cerr << std::endl;
                         }
+                        // Add improved / optimized rule
+                        std::pair<unsigned long, std::vector<Rule>> improved_pair (rule_set_pair.first, std::move(rule_power_set_item));
+                        good_rule_objects.push_back(improved_pair);
+                        improvement_counter_level_2++;
+                        new_lock.unlock(); // Unlock
+                        break;
                     }
                 }
             }
@@ -561,7 +582,7 @@ long double get_rule_performance(const Rule& rule) {
     return 15; // default a bit in the middle (lower end)
 }
 
-void process_stage3_thread(std::vector<std::pair<unsigned long, std::vector<Rule>>>& all_rules, const std::vector<std::vector<std::string>>& all_rules_output, const std::vector<std::vector<std::string>>& all_compare_rules_output, bool optimize_similar_op) {
+void process_stage3_thread(std::vector<std::pair<unsigned long, std::vector<Rule>>>& all_rules, const std::vector<std::vector<std::string>>& all_rules_output, const std::vector<std::vector<std::string>>& all_compare_rules_output, bool optimize_similar_op, const std::vector<size_t>& output_hashes, const std::vector<size_t>& compare_output_hashes, const std::vector<long double>& perf_sums) {
     while(!rule_queue_stage_3.empty() || is_processing) {
         std::unique_lock<std::mutex> lock(lock_obj);
         condition_var.wait(lock, [&] {
@@ -588,9 +609,11 @@ void process_stage3_thread(std::vector<std::pair<unsigned long, std::vector<Rule
             bool matches_none = true;
             if(!all_compare_rules_output.empty()) { // if comparing to another rule-set
                 bool is_bad = false;
-                for (const auto & i : all_compare_rules_output) {
+                for (size_t ci = 0; ci < all_compare_rules_output.size(); ci++) {
                     // Compare output from ruleset with comparison ruleset and if matches, do not save rule (i.e. delete it)
-                    if (all_rules_output[rule_iterator] == i) {
+                    // Hash comparison first for O(1) rejection of non-matches
+                    if (output_hashes[rule_iterator] == compare_output_hashes[ci] &&
+                        all_rules_output[rule_iterator] == all_compare_rules_output[ci]) {
                         // if good_rule_objects contains rule_set then skip
                         matches_none = false;
                         duplicates_removed_level_3_compare++;
@@ -633,7 +656,9 @@ void process_stage3_thread(std::vector<std::pair<unsigned long, std::vector<Rule
             // Comparing to itself, if no comparison rule is set
             for (size_t i = 0; i < all_rules.size(); i++) {
                 // Compare output from ruleset with comparison ruleset
-                if (all_rules_output[rule_iterator] == all_rules_output[i] && i != rule_iterator) {
+                // Hash comparison first for O(1) rejection of non-matches
+                if (i != rule_iterator && output_hashes[rule_iterator] == output_hashes[i] &&
+                    all_rules_output[rule_iterator] == all_rules_output[i]) {
                     // if good_rule_objects contains rule_set -> skip
                     std::pair<unsigned long, std::vector<Rule>> &rule_set_comparison_pair = all_rules[i];
                     matches_none = false;
@@ -755,14 +780,9 @@ void process_stage3_thread(std::vector<std::pair<unsigned long, std::vector<Rule
 
                     // Compare complexity and choose faster one.
                     if(rule_set_pair.second.size() == rule_set_comparison_pair.second.size()) { // if they're the same length, judge what is better efficiency
-                        long double rule_performance = 0;
-                        long double rule_comparison_performance = 0;
-                        for(const auto& rule_item : rule_set_pair.second) {
-                            rule_performance += get_rule_performance(rule_item);
-                        }
-                        for(const auto& rule_item : rule_set_comparison_pair.second) {
-                            rule_comparison_performance += get_rule_performance(rule_item);
-                        }
+                        // Use precomputed performance sums (improvement 7)
+                        long double rule_performance = perf_sums[rule_iterator];
+                        long double rule_comparison_performance = perf_sums[i];
 
                         if(rule_performance >= rule_comparison_performance) {
                             rule_set_pair.first = (rule_set_pair.first < rule_set_comparison_pair.first) ? rule_set_pair.first : rule_set_comparison_pair.first;
@@ -1927,9 +1947,20 @@ int main(int argc, const char *argv[]) {
 
             std::vector<std::vector<std::string>> all_rules_output;
             all_rules_output.reserve(rule_objects.size());
+            // Precomputed hashes and performance sums for fast comparison (improvements 4 & 7)
+            std::vector<size_t> output_hashes;
+            output_hashes.reserve(rule_objects.size());
+            std::vector<long double> perf_sums;
+            perf_sums.reserve(rule_objects.size());
             for (std::pair<unsigned long, std::vector<Rule>> &rule_set_pair: rule_objects) {
                 std::vector<std::string> rule_set_output;
                 rule_set_output.reserve(test_words.size());
+
+                long double perf = 0;
+                for (Rule &rule_item: rule_set_pair.second) {
+                    perf += get_rule_performance(rule_item);
+                }
+                perf_sums.push_back(perf);
 
                 for (const std::string &test_word: test_words) {
                     std::string new_plain{test_word};
@@ -1941,12 +1972,15 @@ int main(int argc, const char *argv[]) {
                         rule_set_output.push_back(std::move(new_plain));
                     }
                 }
+                output_hashes.push_back(hash_string_vector(rule_set_output));
                 all_rules_output.push_back(std::move(rule_set_output));
             }
 
             // render compare rules
             std::vector<std::vector<std::string>> compare_rules_output;
             compare_rules_output.reserve(compare_rule_objects.size());
+            std::vector<size_t> compare_output_hashes;
+            compare_output_hashes.reserve(compare_rule_objects.size());
             for (std::pair<unsigned long, std::vector<Rule>> &rule_set_pair: compare_rule_objects) {
                 std::vector<std::string> compare_rule_set_output;
                 compare_rule_set_output.reserve(test_words.size());
@@ -1961,6 +1995,7 @@ int main(int argc, const char *argv[]) {
                         compare_rule_set_output.push_back(std::move(new_plain));
                     }
                 }
+                compare_output_hashes.push_back(hash_string_vector(compare_rule_set_output));
                 compare_rules_output.push_back(std::move(compare_rule_set_output));
             }
             std::cerr << "Completed Pregenerating Data" << std::endl;
@@ -1969,11 +2004,11 @@ int main(int argc, const char *argv[]) {
 
             if(std::thread::hardware_concurrency() >= 3) {
                 for (size_t t_id = 0; t_id < std::thread::hardware_concurrency()-1; t_id++) {
-                    threads.emplace_back(std::thread(&process_stage3_thread, std::ref(rule_objects), std::ref(all_rules_output), std::ref(compare_rules_output), std::ref(optimize_similar_op)));
+                    threads.emplace_back(std::thread(&process_stage3_thread, std::ref(rule_objects), std::ref(all_rules_output), std::ref(compare_rules_output), std::ref(optimize_similar_op), std::ref(output_hashes), std::ref(compare_output_hashes), std::ref(perf_sums)));
                 }
             } else {
                 for (size_t t_id = 0; t_id < std::thread::hardware_concurrency(); t_id++) {
-                    threads.emplace_back(std::thread(&process_stage3_thread, std::ref(rule_objects), std::ref(all_rules_output), std::ref(compare_rules_output), std::ref(optimize_similar_op)));
+                    threads.emplace_back(std::thread(&process_stage3_thread, std::ref(rule_objects), std::ref(all_rules_output), std::ref(compare_rules_output), std::ref(optimize_similar_op), std::ref(output_hashes), std::ref(compare_output_hashes), std::ref(perf_sums)));
                 }
             }
 
