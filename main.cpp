@@ -185,6 +185,36 @@ std::string convert_from_hashcat(unsigned long line_counter, std::string rule) {
             formatted_rule += rule.substr(offset, width) + '\t';
             offset += width;
         }
+            // insert-string rule: A<N><delim>STR<delim> (hashcat 8.1.0, delimiter-based string)
+        else if (baseRule == 'A') {
+            // A + N (1 char) + delimiter (1 char) + STR + closing delimiter
+            int width = 2; // 'A' + position char
+            if (offset + 2 < rule.length()) {
+                char delim = rule[offset + 2];
+                size_t close = rule.find(delim, offset + 3);
+                if (close != std::string::npos) {
+                    width = static_cast<int>(close) - offset + 1; // include closing delimiter
+                } else {
+                    width = static_cast<int>(rule.length()) - offset; // unterminated, take rest
+                }
+            }
+            if (offset + width > rule.length()) width = rule.length() - offset;
+            std::string raw = rule.substr(offset, width);
+            // Convert AN<delim>STR<delim> into A/N/STR (TSV slash-delimited single token)
+            if (raw.size() >= 4) {
+                char pos_char = raw[1];
+                std::string str_val = raw.substr(3, raw.size() - 4); // strip closing delim
+                formatted_rule += 'A';
+                formatted_rule += '/';
+                formatted_rule += pos_char;
+                formatted_rule += '/';
+                formatted_rule += str_val;
+                formatted_rule += '\t';
+            } else {
+                formatted_rule += raw + '\t'; // malformed, let validation catch it
+            }
+            offset += width;
+        }
             // ignore if the line is a comment
         else if (baseRule == '#')
             offset = 254;
@@ -523,6 +553,8 @@ long double get_rule_performance(const Rule& rule) {
             return 12;
         case 'S': // shift case (hashcat 8.0.0)
             return 16;
+        case 'A': // insert string at position N (hashcat 8.1.0)
+            return 18;
         case 'a': // no-op
             return 25;
     }

@@ -95,6 +95,7 @@ int Rule::rule_identify(char rule_char) {
         case 'N':  // replace Nth occurrence of X with Y
         case 'X':  // insert substring of memory
         case '~':  // character class rules (hashcat 7+)
+        case 'A':  // insert string STR at position N (hashcat 8.1.0)
             return 3;
         default:
             return -1;
@@ -176,6 +177,7 @@ bool Rule::validate_rule() const {
         case 'N':
         case 'X':
         case '~':
+        case 'A':
             if(rule_value_1.empty() || rule_value_2.empty()) {
                 return false;
             }
@@ -566,6 +568,24 @@ std::function<void(std::string&, Rule::Context&)> Rule::build_rule_processor() {
                 if(plaintext.empty() || insert_location > plaintext.size()) return;
                 plaintext.insert(insert_location, rule_value_2);
             };
+
+        case 'A': {  // Insert string STR at position N (hashcat 8.1.0: N=0 prepends, N=z appends)
+            // Accept lowercase 'z' as append sentinel (hashcat uses base36 uppercase, but 'z' is the documented append marker)
+            std::string pos_str = rule_value_1;
+            if (pos_str == "z" || pos_str == "Z") pos_str = "Z";
+            if (pos_str.find_first_not_of("0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ") != std::string::npos) break;
+            int_value_1 = get_number_value(pos_str); // insert location
+            return [insert_location=int_value_1, rule_value_2=rule_value_2](std::string& plaintext, Context&){
+                if(insert_location == 0) {
+                    plaintext.insert(0, rule_value_2);
+                } else if(insert_location >= 35) { // 'Z'/'z' = append
+                    plaintext += rule_value_2;
+                } else {
+                    if(insert_location > plaintext.size()) return;
+                    plaintext.insert(insert_location, rule_value_2);
+                }
+            };
+        }
 
         case 'O':
             if(!value_1_is_numeric || !value_2_is_numeric) break;
@@ -1015,6 +1035,23 @@ std::string Rule::print(int output_channel, bool hashcat_output) {  // 0 = stdou
             }
             break;
         case 3:
+            if (rule == 'A' && hashcat_output) {  // hashcat 8.1.0 format: AN"STR"
+                std::string str_copy = rule_2_copy;
+                char delim = '"';
+                if (str_copy.find('"') != std::string::npos) delim = '/';
+                if (output_channel == 0) {
+                    std::cout << rule << rule_1_copy << delim << str_copy << delim;
+                } else if (output_channel == 1) {
+                    std::cerr << rule << rule_1_copy << delim << str_copy << delim;
+                } else if (output_channel == 2) {
+                    debug_string += rule;
+                    debug_string += rule_1_copy;
+                    debug_string += delim;
+                    debug_string += str_copy;
+                    debug_string += delim;
+                }
+                break;
+            }
             if (rule_value_1.size() > 1) {  // if the first rule is multi-byte
                 if (!hashcat_output) { // '/' is only a delimiter in the TSV format, not in the hashcat format
                     start_pos = rule_1_copy.find('/');
