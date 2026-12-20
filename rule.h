@@ -35,7 +35,7 @@ public:
     char tilde_class_char = 0;
     std::string tilde_replace_value;
 
-    Rule(char input_rule, const std::string &input_rule_value_1, const std::string &input_rule_value_2);
+    Rule(char input_rule, std::string input_rule_value_1, std::string input_rule_value_2);
     std::string print(int output_channel=0, bool hashcat_output = false);
     void process(std::string& plaintext, Context& ctx);
     void build_rule_processor();

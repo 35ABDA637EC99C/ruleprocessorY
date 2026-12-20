@@ -8,9 +8,9 @@
 #include <cstring>
 
 
-Rule::Rule(const char input_rule, const std::string& input_rule_value_1, const std::string& input_rule_value_2) {
-    rule_value_1 = input_rule_value_1;
-    rule_value_2 = input_rule_value_2;
+Rule::Rule(const char input_rule, std::string input_rule_value_1, std::string input_rule_value_2) {
+    rule_value_1 = std::move(input_rule_value_1);
+    rule_value_2 = std::move(input_rule_value_2);
     rule = input_rule;
     invalid_rule = !validate_rule();
     if(invalid_rule) {
@@ -532,7 +532,7 @@ void Rule::process(std::string& plaintext, Context& ctx) {
 
         case ']':
             if(plaintext.empty()) return;
-            plaintext.erase(plaintext.size()-1, 1);
+            plaintext.pop_back();
             return;
 
         case 'E': {

@@ -84,7 +84,7 @@ static void show_usage() {
     << "\t--optimized-words\t\tLose cracks, but remove more rules. !USE_WITH_CAUTION!\n"
     << "\t--show-rule [DELIMITER]\t\tPrint out the rule prior to the plain. Delimiter optional (not \\0 or -). Default: \\t\n\n"
     << "\t--format-rules\t\tPerform no actions, only format rules.\n"
-    << "Version: 2.0.1\n\n"
+    << "Version: 2.0.2\n\n"
     << std::endl;
 }
 
@@ -116,10 +116,9 @@ static inline size_t hash_string_vector(const std::vector<std::string>& v) {
 std::string optimize_debug_file;
 std::vector<std::string> invalid_lines;
 
-// Convert from Hashcat to TSV format (for RuleProcessorY)
-std::string convert_from_hashcat(unsigned long line_counter, std::string rule) {
-    // Static lookup table for rule widths (0=unknown, 1=single, 2=double, 3=triple, 4=quad)
-    // Initialized once, provides O(1) lookup instead of O(log n) std::set lookups per call.
+// Parse a hashcat-format line directly into tokens, avoiding intermediate TSV string + split.
+// Returns empty vector for comments, or a vector with one element "!!!INVALID_RULE!!!" for invalid rules.
+std::vector<std::string> parse_hashcat_line(unsigned long line_counter, const std::string& rule) {
     static const std::array<int, 256> rule_width = [] {
         std::array<int, 256> tbl{};
         auto set = [&tbl](int w, const char* chars) {
@@ -131,131 +130,123 @@ std::string convert_from_hashcat(unsigned long line_counter, std::string rule) {
         set(4, "NX");
         return tbl;
     }();
-    std::string formatted_rule;
-    int offset;
-    char baseRule;
-    formatted_rule = "";
 
-    // width of one operand: a single character or a \xHH escape
-    auto operand_width = [&rule](int pos) -> int {
-        if (pos >= 0 && static_cast<size_t>(pos) + 2 <= rule.size() && rule.substr(pos, 2) == "\\x") return 4;
+    std::vector<std::string> tokens;
+    tokens.reserve(8);
+    const size_t rule_len = rule.size();
+    const char* rule_data = rule.data();
+
+    auto is_hex_escape = [&](size_t pos) -> bool {
+        return pos + 1 < rule_len && rule_data[pos] == '\\' && rule_data[pos + 1] == 'x';
+    };
+
+    auto operand_width = [&](size_t pos) -> int {
+        if (is_hex_escape(pos)) return 4;
         return 1;
     };
 
-    for (offset = 0; offset < rule.length();) {
-        // get rule identifier
-        baseRule = rule[offset];
+    for (size_t offset = 0; offset < rule_len;) {
+        const char baseRule = rule_data[offset];
 
-        // skip if it's the space separator
         if (baseRule == ' ')
             offset += 1;
-
-            // check if the rule is 1 character wide
         else if (rule_width[static_cast<unsigned char>(baseRule)] == 1) {
-            formatted_rule += rule.substr(offset, 1) + '\t';
+            tokens.emplace_back(1, baseRule);
             offset += 1;
         }
-            // check if the rule is 2 characters wide
         else if (rule_width[static_cast<unsigned char>(baseRule)] == 2) {
-            // check for hex notation
-            if (rule.substr(offset + 1, 2) == "\\x") {
-                formatted_rule += rule.substr(offset, 5) + '\t';
+            if (is_hex_escape(offset + 1)) {
+                tokens.emplace_back(rule_data + offset, 5);
                 offset += 5;
-            }
-            else {
-                formatted_rule += rule.substr(offset, 2) + '\t';
+            } else {
+                tokens.emplace_back(rule_data + offset, 2);
                 offset += 2;
             }
         }
-            // check if the rule is 3 characters wide
         else if (rule_width[static_cast<unsigned char>(baseRule)] == 3) {
-            // check for hex notation
-
-            if (rule.length() >= (offset+9) && (rule.substr(offset + 1, 2) == "\\x" && rule.substr(offset + 5, 2) == "\\x")) {
-                formatted_rule += rule.substr(offset, 9) + '\t';
+            if (offset + 9 <= rule_len && is_hex_escape(offset + 1) && is_hex_escape(offset + 5)) {
+                tokens.emplace_back(rule_data + offset, 9);
                 offset += 9;
             }
-            else if (rule.length() >= (offset+6) && (rule.substr(offset + 1, 2) == "\\x" || rule.substr(offset + 2, 2) == "\\x")) {
-                formatted_rule += rule.substr(offset, 6) + '\t';
+            else if (offset + 6 <= rule_len && (is_hex_escape(offset + 1) || is_hex_escape(offset + 2))) {
+                tokens.emplace_back(rule_data + offset, 6);
                 offset += 6;
             }
             else {
-                formatted_rule += rule.substr(offset, 3) + '\t';
+                tokens.emplace_back(rule_data + offset, 3);
                 offset += 3;
             }
         }
-            // check if the rule is 4 characters wide (3 operands, each a char or \xHH escape)
         else if (rule_width[static_cast<unsigned char>(baseRule)] == 4) {
             int width = 1;
             for (int operand = 0; operand < 3; operand++) {
                 width += operand_width(offset + width);
             }
-            if (offset + width > rule.length()) width = rule.length() - offset; // malformed rule, let validation catch it
-            formatted_rule += rule.substr(offset, width) + '\t';
+            if (offset + width > rule_len) width = rule_len - offset;
+            tokens.emplace_back(rule_data + offset, width);
             offset += width;
         }
-            // character class rules: ~<op> followed by 2 or 3 items ('?', class char, optional replacement / position)
         else if (baseRule == '~') {
-            int width = 2; // '~' + sub-operation
-            if (offset + 1 < rule.length()) {
-                const char sub_op = rule[offset + 1];
+            int width = 2;
+            if (offset + 1 < rule_len) {
+                const char sub_op = rule_data[offset + 1];
                 const int item_count = (sub_op == 's' || sub_op == '=' || sub_op == '%') ? 3 : 2;
                 for (int item = 0; item < item_count; item++) {
                     width += operand_width(offset + width);
                 }
             }
-            if (offset + width > rule.length()) width = rule.length() - offset; // malformed rule, let validation catch it
-            formatted_rule += rule.substr(offset, width) + '\t';
+            if (offset + width > rule_len) width = rule_len - offset;
+            tokens.emplace_back(rule_data + offset, width);
             offset += width;
         }
-            // insert-string rule: A<N><delim>STR<delim> (hashcat 8.1.0, delimiter-based string)
         else if (baseRule == 'A') {
-            // A + N (1 char) + delimiter (1 char) + STR + closing delimiter
-            int width = 2; // 'A' + position char
-            if (offset + 2 < rule.length()) {
-                char delim = rule[offset + 2];
+            int width = 2;
+            if (offset + 2 < rule_len) {
+                char delim = rule_data[offset + 2];
                 size_t close = rule.find(delim, offset + 3);
                 if (close != std::string::npos) {
-                    width = static_cast<int>(close) - offset + 1; // include closing delimiter
+                    width = static_cast<int>(close) - offset + 1;
                 } else {
-                    width = static_cast<int>(rule.length()) - offset; // unterminated, take rest
+                    width = static_cast<int>(rule_len) - offset;
                 }
             }
-            if (offset + width > rule.length()) width = rule.length() - offset;
-            std::string raw = rule.substr(offset, width);
-            // Convert AN<delim>STR<delim> into A/N/STR (TSV slash-delimited single token)
-            if (raw.size() >= 4) {
-                char pos_char = raw[1];
-                std::string str_val = raw.substr(3, raw.size() - 4); // strip closing delim
-                formatted_rule += 'A';
-                formatted_rule += '/';
-                formatted_rule += pos_char;
-                formatted_rule += '/';
-                formatted_rule += str_val;
-                formatted_rule += '\t';
+            if (offset + width > rule_len) width = rule_len - offset;
+            if (width >= 4) {
+                // Convert AN<delim>STR<delim> into A/N/STR (single token)
+                std::string token;
+                token.reserve(width);
+                token += 'A';
+                token += '/';
+                token += rule_data[offset + 1];
+                token += '/';
+                token.append(rule_data + offset + 3, width - 4);
+                tokens.emplace_back(std::move(token));
             } else {
-                formatted_rule += raw + '\t'; // malformed, let validation catch it
+                tokens.emplace_back(rule_data + offset, width);
             }
             offset += width;
         }
-            // ignore if the line is a comment
         else if (baseRule == '#')
-            offset = 254;
-            // error if the baseRule is unknown
+            break;
         else {
             std::cerr << "Unknown rule function [" << line_counter << "]: \"" << baseRule << "\"" << std::endl;
-            offset = 254;
-            return "!!!INVALID_RULE!!!";
+            tokens.clear();
+            tokens.emplace_back("!!!INVALID_RULE!!!");
+            return tokens;
         }
     }
-    // Remove last \t
-    if (!formatted_rule.empty() && formatted_rule.back() == '\t') {
-        formatted_rule.pop_back();
-    }
-    return formatted_rule;
+    return tokens;
 }
 
 void process_stage1_thread(const std::vector<std::string>& test_words) {
+    // Thread-local reusable buffer to avoid repeated string allocations
+    thread_local std::string new_plain_buffer;
+    thread_local Rule::Context ctx;
+    // Pre-reserve to avoid reallocations during processing
+    if (new_plain_buffer.capacity() < 20000) {
+        new_plain_buffer.reserve(20000);
+    }
+
     while(!rule_queue.empty() || is_processing) {
         std::unique_lock<std::mutex> lock(lock_obj);
         condition_var.wait(lock, [&] {
@@ -265,38 +256,46 @@ void process_stage1_thread(const std::vector<std::string>& test_words) {
             lock.unlock();
             continue;
         }
-        std::vector<std::pair<unsigned long, std::vector<Rule>>> rule_buffer = rule_queue.front();
+        std::vector<std::pair<unsigned long, std::vector<Rule>>> rule_buffer = std::move(rule_queue.front());
         rule_queue.pop();
         lock.unlock();
 
         for(auto& rule_set_pair : rule_buffer) {
+            // Hoist invariant ':' check out of the test word loop
+            if (rule_set_pair.second[0].rule == ':') {
+                std::unique_lock<std::mutex> new_lock(result_rule_mutex);
+                good_rule_objects.emplace_back(std::move(rule_set_pair));
+                new_lock.unlock();
+                continue;
+            }
+
             bool changes_made = false;
             for (const std::string &test_word: test_words) {
-                if (rule_set_pair.second[0].rule == ':') {
-                    changes_made = true;
-                    continue;
-                }
-
-                std::string new_plain{test_word};
-                Rule::Context ctx;
+                new_plain_buffer = test_word;
+                ctx.memory_set = false; // memory.clear() unnecessary when memory_set is false
                 for (Rule &rule_item: rule_set_pair.second) {
-                    rule_item.process(new_plain, ctx);
+                    rule_item.process(new_plain_buffer, ctx);
                 }
 
-                if (test_word != new_plain && !new_plain.empty()) {
+                if (test_word != new_plain_buffer && !new_plain_buffer.empty()) {
                     changes_made = true;
+                    break; // Early exit: rule already known to make changes
                 }
             }
 
-            for (Rule &rule_item: rule_set_pair.second) {
-                if (rule_item.rule == 's' && rule_item.rule_value_1 != rule_item.rule_value_2) {
-                    changes_made = true;
+            // Only check 's' rules if no changes found yet
+            if (!changes_made) {
+                for (Rule &rule_item: rule_set_pair.second) {
+                    if (rule_item.rule == 's' && rule_item.rule_value_1 != rule_item.rule_value_2) {
+                        changes_made = true;
+                        break;
+                    }
                 }
             }
 
             if (changes_made) {
                 std::unique_lock<std::mutex> new_lock(result_rule_mutex); // Lock
-                good_rule_objects.emplace_back(rule_set_pair);
+                good_rule_objects.emplace_back(std::move(rule_set_pair));
                 new_lock.unlock();
                 continue;
             }
@@ -1423,43 +1422,36 @@ int main(int argc, const char *argv[]) {
             line_counter++;
             continue;
         }
+        std::vector<Rule> rule_set;
+        std::vector<std::string> raw_rules;
         if(hashcat_input) {
-            line = convert_from_hashcat(line_counter, line);
-            if(line == "!!!INVALID_RULE!!!") {
+            raw_rules = parse_hashcat_line(line_counter, line);
+            if(raw_rules.size() == 1 && raw_rules[0] == "!!!INVALID_RULE!!!") {
                 invalid_lines.push_back(std::move(line));
                 line_counter++;
                 continue;
             }
-        }
-        std::vector<Rule> rule_set;
-        std::vector<std::string> raw_rules;
-        if(hashcat_input) {
-            raw_rules = split(line, '\t');
         } else {
             raw_rules = split(line, delimiter);
         }
         bool is_valid = true;
         int i = 0;
-        for(std::string raw_rule : raw_rules) {
+        for(const std::string& raw_rule : raw_rules) {
             if(raw_rule.empty()) continue;
-            char rule;
-            std::string rule_value;
-            std::string rule_value_2;
             i++;
             if(i % 100000 == 0) {
                 std::cerr << "Parsed " << i << " rules" << std::endl;
             }
 
-            if(Rule::rule_identify(raw_rule[0]) == 1) {
-                rule = raw_rule[0];
-                rule_set.emplace_back(static_cast<char>(rule), "", "");
+            const int rule_type = Rule::rule_identify(raw_rule[0]);
+
+            if(rule_type == 1) {
+                rule_set.emplace_back(raw_rule[0], "", "");
                 continue;
             }
 
-            if(Rule::rule_identify(raw_rule[0]) == 2 && raw_rule.size() >= 2) {
-                rule = raw_rule[0];
-                rule_value = raw_rule.substr(1, raw_rule.size());
-                rule_set.emplace_back(static_cast<char>(rule), rule_value, "");
+            if(rule_type == 2 && raw_rule.size() >= 2) {
+                rule_set.emplace_back(raw_rule[0], raw_rule.substr(1), "");
                 continue;
             }
 
@@ -1468,22 +1460,20 @@ int main(int argc, const char *argv[]) {
                 continue;
             }
 
-            if(Rule::rule_identify(raw_rule[0]) == 3 && raw_rule.size() >= 3) {
-                rule = raw_rule[0];
-                rule_value = raw_rule[1];
-                rule_value_2 = raw_rule.substr(2, raw_rule.size());
-                if(count(raw_rule.begin(),raw_rule.end(),'/') >= 2) {
-                    replace(raw_rule, "\\/", "\xFF\xFF"); // Fix escaped \/ to /
-                    std::vector<std::string> raw_rule_parts = split(raw_rule, '/'); // Fix escaped \/ to /
+            if(rule_type == 3 && raw_rule.size() >= 3) {
+                if(std::count(raw_rule.begin(), raw_rule.end(), '/') >= 2) {
+                    // Multi-char rule with / delimiters
+                    std::string modified = raw_rule;
+                    replace(modified, "\\/", "\xFF\xFF"); // Fix escaped \/ to /
+                    std::vector<std::string> raw_rule_parts = split(modified, '/');
                     for(auto &raw_rule_part : raw_rule_parts) {
                         replace(raw_rule_part, "\xFF\xFF", "/"); // Fix escaped \/ to /
                     }
-
-                    rule_value = raw_rule_parts[1];
-                    rule_value_2 = (raw_rule_parts.size() == 2) ? "" : raw_rule_parts[2];
-                    rule_set.emplace_back(static_cast<char>(rule), rule_value, rule_value_2);
+                    std::string rv1 = raw_rule_parts.size() > 1 ? raw_rule_parts[1] : "";
+                    std::string rv2 = raw_rule_parts.size() > 2 ? raw_rule_parts[2] : "";
+                    rule_set.emplace_back(raw_rule[0], std::move(rv1), std::move(rv2));
                 } else {
-                    rule_set.emplace_back(static_cast<char>(rule), rule_value, rule_value_2);
+                    rule_set.emplace_back(raw_rule[0], std::string(1, raw_rule[1]), raw_rule.substr(2));
                 }
                 continue;
             }
@@ -1518,58 +1508,56 @@ int main(int argc, const char *argv[]) {
                 line_counter++;
                 continue;
             }
-            if(hashcat_input) {
-                line = convert_from_hashcat(line_counter, line);
-            }
             std::vector<Rule> rule_set;
-            std::vector<std::string> raw_rules = split(line, delimiter);
+            std::vector<std::string> raw_rules;
+            if(hashcat_input) {
+                raw_rules = parse_hashcat_line(line_counter, line);
+                if(raw_rules.size() == 1 && raw_rules[0] == "!!!INVALID_RULE!!!") {
+                    line_counter++;
+                    continue;
+                }
+            } else {
+                raw_rules = split(line, delimiter);
+            }
             bool is_valid = true;
             int i = 0;
-            for(std::string raw_rule : raw_rules) {
+            for(const std::string& raw_rule : raw_rules) {
                 if(raw_rule.empty()) continue;
-                char rule;
-                std::string rule_value;
-                std::string rule_value_2;
                 i++;
                 if(i % 100000 == 0) {
                     std::cerr << "Parsed " << i << " rules" << std::endl;
                 }
 
-                if(Rule::rule_identify(raw_rule[0]) == 1) {
-                    rule = raw_rule[0];
-                    rule_set.emplace_back(static_cast<char>(rule), "", "");
+                const int rule_type = Rule::rule_identify(raw_rule[0]);
+
+                if(rule_type == 1) {
+                    rule_set.emplace_back(raw_rule[0], "", "");
                     continue;
                 }
 
-                if(Rule::rule_identify(raw_rule[0]) == 2 && raw_rule.size() >= 2) {
-                    rule = raw_rule[0];
-                    rule_value = raw_rule.substr(1, raw_rule.size());
-                    rule_set.emplace_back(static_cast<char>(rule), rule_value, "");
+                if(rule_type == 2 && raw_rule.size() >= 2) {
+                    rule_set.emplace_back(raw_rule[0], raw_rule.substr(1), "");
                     continue;
                 }
 
-                if(raw_rule == "S") { // bare 'S' = hashcat 8.0.0 shift-case (unary); 'SXY' below = replace first occurrence
+                if(raw_rule == "S") {
                     rule_set.emplace_back('S', "", "");
                     continue;
                 }
 
-                if(Rule::rule_identify(raw_rule[0]) == 3 && raw_rule.size() >= 3) {
-                    rule = raw_rule[0];
-                    rule_value = raw_rule[1];
-                    rule_value_2 = raw_rule.substr(2, raw_rule.size());
-                    if(count(raw_rule.begin(),raw_rule.end(),'/') >= 2) {
-                        replace(raw_rule, "\\/", "\xFF\xFF"); // Fix escaped \/ to /
-                        std::vector<std::string> raw_rule_parts = split(raw_rule, '/'); // Fix escaped \/ to /
+                if(rule_type == 3 && raw_rule.size() >= 3) {
+                    if(std::count(raw_rule.begin(), raw_rule.end(), '/') >= 2) {
+                        std::string modified = raw_rule;
+                        replace(modified, "\\/", "\xFF\xFF");
+                        std::vector<std::string> raw_rule_parts = split(modified, '/');
                         for(auto &raw_rule_part : raw_rule_parts) {
-                            replace(raw_rule_part, "\xFF\xFF", "/"); // Fix escaped \/ to /
+                            replace(raw_rule_part, "\xFF\xFF", "/");
                         }
-
-
-                        rule_value = raw_rule_parts[1];
-                        rule_value_2 = raw_rule_parts[2];
-                        rule_set.emplace_back(static_cast<char>(rule), rule_value, rule_value_2);
+                        std::string rv1 = raw_rule_parts.size() > 1 ? raw_rule_parts[1] : "";
+                        std::string rv2 = raw_rule_parts.size() > 2 ? raw_rule_parts[2] : "";
+                        rule_set.emplace_back(raw_rule[0], std::move(rv1), std::move(rv2));
                     } else {
-                        rule_set.emplace_back(static_cast<char>(rule), rule_value, rule_value_2);
+                        rule_set.emplace_back(raw_rule[0], std::string(1, raw_rule[1]), raw_rule.substr(2));
                     }
                     continue;
                 }
@@ -1597,27 +1585,31 @@ int main(int argc, const char *argv[]) {
     if(format_rules) {
         line_counter = 1;
         size_t comment_idx = 0;
+        std::string output_buffer;
+        output_buffer.reserve(rule_objects.size() * 32);
         for(auto& rule_pairs : rule_objects) {
             while(comment_idx < ordered_comments.size() && line_counter == ordered_comments[comment_idx].first) { // print comments
-                std::cout << ordered_comments[comment_idx].second << std::endl;
+                output_buffer += ordered_comments[comment_idx].second;
+                output_buffer += '\n';
                 comment_idx++;
                 line_counter++;
             }
             for(int i = 0; i < rule_pairs.second.size(); i++) {
-                rule_pairs.second[i].print(0, hashcat_output);
+                output_buffer += rule_pairs.second[i].print(2, hashcat_output);
                 if(i != rule_pairs.second.size()-1) {
                     if(hashcat_output) {
-                        std::cout << ' '; // hashcat formatting
+                        output_buffer += ' '; // hashcat formatting
                     } else {
                         if(!no_delimiter) {
-                            std::cout << delimiter; // RuleProcessorY formatting
+                            output_buffer += delimiter; // RuleProcessorY formatting
                         }
                     }
                 }
             }
-            std::cout << std::endl;
+            output_buffer += '\n';
             line_counter++;
         }
+        std::cout << output_buffer;
         return 0;
     }
 
@@ -1647,10 +1639,19 @@ int main(int argc, const char *argv[]) {
                 test_words.push_back(std::move(alphabet));
             }
         } else {
+            // Put diverse alphanumeric strings first for faster change detection
+            for (int i = 0; i < 37; i++) { // create alphanumeric strings of different lengths
+                std::string alphabet = "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ";
+                if (i % 2 == 0) reverse(alphabet.begin(), alphabet.end()); // reverse every other alphabet
+                alphabet.erase(0, alphabet.length() - i - 1);
+                test_words.push_back(std::move(alphabet));
+            }
+
             for (int i = 0x0; i <= 0xff; i++) {
                 test_words.emplace_back(37, char(i)); // 37 x the char for 0-9A-Z positional
             }
 
+            // Large strings last - expensive to copy, only reached if needed
             std::string all_chars;
             for (int i = 0x0; i <= 0xff; i++) { // create a string with all possible hex values
                 for (int j = 0; j < 37; j++) { // 37 x the char for 0-9A-Z positional
@@ -1661,13 +1662,6 @@ int main(int argc, const char *argv[]) {
             test_words.push_back(all_chars);
             reverse(all_chars.begin(), all_chars.end());
             test_words.push_back(all_chars);
-
-            for (int i = 0; i < 37; i++) { // create alphanumeric strings of different lengths
-                std::string alphabet = "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ";
-                if (i % 2 == 0) reverse(alphabet.begin(), alphabet.end()); // reverse every other alphabet
-                alphabet.erase(0, alphabet.length() - i - 1);
-                test_words.push_back(std::move(alphabet));
-            }
         }
 
         if(!input_wordlist.empty()) {
@@ -1726,7 +1720,7 @@ int main(int argc, const char *argv[]) {
                 queue_buffer.emplace_back(rule_set_pair);
                 if (queue_buffer.size() > 10) {
                     std::unique_lock<std::mutex> lock(lock_obj); // push to queue
-                    rule_queue.push(queue_buffer);
+                    rule_queue.push(std::move(queue_buffer));
                     lock.unlock();
 
                     queue_buffer.clear();
@@ -1736,7 +1730,7 @@ int main(int argc, const char *argv[]) {
 
             if (!queue_buffer.empty()) {
                 std::unique_lock<std::mutex> lock(lock_obj); // push to queue
-                rule_queue.push(queue_buffer);
+                rule_queue.push(std::move(queue_buffer));
                 lock.unlock();
 
                 queue_buffer.clear();
@@ -1762,7 +1756,7 @@ int main(int argc, const char *argv[]) {
 
 
             // Reset rule collection with better rules
-            rule_objects = good_rule_objects;
+            rule_objects = std::move(good_rule_objects);
             good_rule_objects.clear();
             good_rule_objects.reserve(rule_objects.size()); // Reserve memory
             time(&end);
@@ -1832,7 +1826,7 @@ int main(int argc, const char *argv[]) {
                 queue_buffer.emplace_back(rule_set_pair);
                 if (queue_buffer.size() > 10) {
                     std::unique_lock<std::mutex> lock(lock_obj); // push to queuedd
-                    rule_queue.push(queue_buffer);
+                    rule_queue.push(std::move(queue_buffer));
                     lock.unlock();
 
                     queue_buffer.clear();
@@ -1844,7 +1838,7 @@ int main(int argc, const char *argv[]) {
             // Empty out the queue
             if (!queue_buffer.empty()) {
                 std::unique_lock<std::mutex> empty_lock(lock_obj); // push to queue
-                rule_queue.push(queue_buffer);
+                rule_queue.push(std::move(queue_buffer));
                 empty_lock.unlock();
                 queue_buffer.clear();
                 condition_var.notify_one();
@@ -1869,7 +1863,7 @@ int main(int argc, const char *argv[]) {
             // End empty out the queue
 
             // Reset rule collection with better rules
-            rule_objects = good_rule_objects;
+            rule_objects = std::move(good_rule_objects);
             good_rule_objects.clear();
             time(&end);
             double time_taken = std::ceil(static_cast<double>(end - start) * 100.0) / 100.0;
@@ -2056,7 +2050,7 @@ int main(int argc, const char *argv[]) {
             is_processing = true;
             // End empty out the queue
 
-            rule_objects = good_rule_objects;
+            rule_objects = std::move(good_rule_objects);
             good_rule_objects.clear();
             time(&end);
             time(&absolute_end);
@@ -2166,7 +2160,7 @@ int main(int argc, const char *argv[]) {
             is_processing = true;
             // End empty out the queue
 
-            rule_objects = good_rule_objects;
+            rule_objects = std::move(good_rule_objects);
             good_rule_objects.clear();
             time(&end);
             time(&absolute_end);
@@ -2205,27 +2199,32 @@ int main(int argc, const char *argv[]) {
 
         line_counter = 1;
         size_t comment_idx = 0;
+        // Build output in a buffer to minimize write syscalls
+        std::string output_buffer;
+        output_buffer.reserve(rule_objects.size() * 32);
         for(auto& rule_pairs : rule_objects) {
             while(comment_idx < ordered_comments.size() && line_counter == ordered_comments[comment_idx].first) { // print comments
-                std::cout << ordered_comments[comment_idx].second << std::endl;
+                output_buffer += ordered_comments[comment_idx].second;
+                output_buffer += '\n';
                 comment_idx++;
                 line_counter++;
             }
             for(int i = 0; i < rule_pairs.second.size(); i++) {
-                rule_pairs.second[i].print(0, hashcat_output);
+                output_buffer += rule_pairs.second[i].print(2, hashcat_output);
                 if(i != rule_pairs.second.size()-1) {
                     if(hashcat_output) {
-                        std::cout << ' '; // hashcat formatting
+                        output_buffer += ' '; // hashcat formatting
                     } else {
                         if(!no_delimiter) {
-                            std::cout << delimiter; // RuleProcessorY formatting
+                            output_buffer += delimiter; // RuleProcessorY formatting
                         }
                     }
                 }
             }
-            std::cout << std::endl;
+            output_buffer += '\n';
             line_counter++;
         }
+        std::cout << output_buffer;
 
 //        if(invalid_lines.size() > 1) std::cout << std::endl;
 //        for(auto line : invalid_lines) {
