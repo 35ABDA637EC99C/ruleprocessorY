@@ -989,30 +989,57 @@ void Rule::process(std::string& plaintext, Context& ctx) {
 }
 
 std::string Rule::print(int output_channel, bool hashcat_output) {  // 0 = stdout, 1 = error, 2 = return
-    std::string rule_1_copy = rule_value_1;
-    std::string rule_2_copy = rule_value_2;
     std::string debug_string;
 
-    // Replace tabs with hex encoded tabs
-    size_t start_pos = rule_1_copy.find('\t');
-    if(start_pos != std::string::npos) {
-        rule_1_copy.replace(start_pos, 1, "\\x09");
+    // Determine if copies are needed (i.e., if any character replacement will occur).
+    // Slash replacement applies to case-3 multi-byte rules when not using hashcat output.
+    const bool slash_applies = Rule::rule_identify(rule) == 3 && !hashcat_output &&
+                                (rule_value_1.size() > 1 || rule_value_2.size() > 1);
+
+    const bool r1_has_tab = rule_value_1.find('\t') != std::string::npos;
+    const bool r2_has_tab = rule_value_2.find('\t') != std::string::npos;
+    const bool r1_has_space = hashcat_output && rule_value_1.find(' ') != std::string::npos;
+    const bool r2_has_space = hashcat_output && rule_value_2.find(' ') != std::string::npos;
+    const bool r1_has_slash = slash_applies && rule_value_1.find('/') != std::string::npos;
+    const bool r2_has_slash = slash_applies && rule_value_2.find('/') != std::string::npos;
+
+    const bool need_copy_1 = r1_has_tab || r1_has_space || r1_has_slash;
+    const bool need_copy_2 = r2_has_tab || r2_has_space || r2_has_slash;
+
+    std::string rule_1_storage, rule_2_storage;
+    if (need_copy_1) {
+        rule_1_storage = rule_value_1;
+        if (r1_has_tab) {
+            size_t pos = rule_1_storage.find('\t');
+            rule_1_storage.replace(pos, 1, "\\x09");
+        }
+        if (r1_has_space) {
+            size_t pos = rule_1_storage.find(' ');
+            rule_1_storage.replace(pos, 1, "\\x20");
+        }
+        if (r1_has_slash) {
+            size_t pos = rule_1_storage.find('/');
+            rule_1_storage.replace(pos, 1, "\\/");
+        }
     }
-    start_pos = rule_2_copy.find('\t');
-    if(start_pos != std::string::npos) {
-        rule_2_copy.replace(start_pos, 1, "\\x09");
+    if (need_copy_2) {
+        rule_2_storage = rule_value_2;
+        if (r2_has_tab) {
+            size_t pos = rule_2_storage.find('\t');
+            rule_2_storage.replace(pos, 1, "\\x09");
+        }
+        if (r2_has_space) {
+            size_t pos = rule_2_storage.find(' ');
+            rule_2_storage.replace(pos, 1, "\\x20");
+        }
+        if (r2_has_slash) {
+            size_t pos = rule_2_storage.find('/');
+            rule_2_storage.replace(pos, 1, "\\/");
+        }
     }
 
-    if(hashcat_output) {
-        start_pos = rule_1_copy.find(' ');
-        if(start_pos != std::string::npos) {
-            rule_1_copy.replace(start_pos, 1, "\\x20");
-        }
-        start_pos = rule_2_copy.find(' ');
-        if(start_pos != std::string::npos) {
-            rule_2_copy.replace(start_pos, 1, "\\x20");
-        }
-    }
+    const std::string& rule_1_copy = need_copy_1 ? rule_1_storage : rule_value_1;
+    const std::string& rule_2_copy = need_copy_2 ? rule_2_storage : rule_value_2;
 
     switch(Rule::rule_identify(rule)) {
         case 1:
@@ -1053,18 +1080,6 @@ std::string Rule::print(int output_channel, bool hashcat_output) {  // 0 = stdou
                 break;
             }
             if (rule_value_1.size() > 1) {  // if the first rule is multi-byte
-                if (!hashcat_output) { // '/' is only a delimiter in the TSV format, not in the hashcat format
-                    start_pos = rule_1_copy.find('/');
-                    if (start_pos != std::string::npos) {
-                        rule_1_copy.replace(start_pos, 1, "\\/");
-                    }
-
-                    start_pos = rule_2_copy.find('/');
-                    if (start_pos != std::string::npos) {
-                        rule_2_copy.replace(start_pos, 1, "\\/");
-                    }
-                }
-
                 if (output_channel == 0) {
                     std::cout << rule << '/' << rule_1_copy << '/' << rule_2_copy;
                 } else if (output_channel == 1) {
@@ -1077,18 +1092,6 @@ std::string Rule::print(int output_channel, bool hashcat_output) {  // 0 = stdou
                     debug_string += rule_2_copy;
                 }
             } else if (rule_value_2.size() > 1) {  // if the second rule is multi-byte
-                if (!hashcat_output) { // '/' is only a delimiter in the TSV format, not in the hashcat format
-                    start_pos = rule_1_copy.find('/');
-                    if (start_pos != std::string::npos) {
-                        rule_1_copy.replace(start_pos, 1, "\\/");
-                    }
-
-                    start_pos = rule_2_copy.find('/');
-                    if (start_pos != std::string::npos) {
-                        rule_2_copy.replace(start_pos, 1, "\\/");
-                    }
-                }
-
                 if (output_channel == 0) {
                     if (hashcat_output) {
                         std::cout << rule << rule_1_copy << rule_2_copy;

@@ -11,6 +11,7 @@
 #include <queue>
 #include <mutex>
 #include <set>
+#include <array>
 #include <condition_variable>
 #include "rule.h"
 
@@ -30,13 +31,18 @@ bool replace(std::string& str, const std::string& from, const std::string& to) {
 
 std::vector<std::string> split(const std::string& input_string, char delimiter) {
     std::vector<std::string> internal;
-    std::stringstream ss(input_string); // Turn the string into a stream.
-    std::string tok;
+    if (input_string.empty()) return internal;
 
-    while(getline(ss, tok, delimiter)) {
-        internal.push_back(tok);
+    size_t start = 0;
+    size_t pos = input_string.find(delimiter);
+    while (pos != std::string::npos) {
+        internal.emplace_back(input_string, start, pos - start);
+        start = pos + 1;
+        pos = input_string.find(delimiter, start);
     }
-
+    if (start < input_string.size()) {
+        internal.emplace_back(input_string, start, std::string::npos);
+    }
     return internal;
 }
 
@@ -78,7 +84,7 @@ static void show_usage() {
     << "\t--optimized-words\t\tLose cracks, but remove more rules. !USE_WITH_CAUTION!\n"
     << "\t--show-rule [DELIMITER]\t\tPrint out the rule prior to the plain. Delimiter optional (not \\0 or -). Default: \\t\n\n"
     << "\t--format-rules\t\tPerform no actions, only format rules.\n"
-    << "Version: 2.0.0\n\n"
+    << "Version: 2.0.1\n\n"
     << std::endl;
 }
 
@@ -112,11 +118,19 @@ std::vector<std::string> invalid_lines;
 
 // Convert from Hashcat to TSV format (for RuleProcessorY)
 std::string convert_from_hashcat(unsigned long line_counter, std::string rule) {
-    // sets of each rule width
-    std::set<char> single_wide = { ':', 'l', 'u', 'c', 'C', 't', 'r', 'd', 'f', '{', '}', '[', ']', 'k', 'K', 'q','E', 'S', 'a', 'M', '4', '6', 'Q', 'h', 'H' };
-    std::set<char> double_wide = { 'T', 'p', 'D', 'Z', 'z', '$', '^', '<', '>', '_', '\'', '!', '/', '@' ,'-', '+', 'y', 'Y', 'L', 'R', '.', ',', 'e', '(', ')' };
-    std::set<char> triple_wide = { 's', 'x', 'O', 'o', 'i', '*', '3', '=', '%', 'B', 'v' };
-    std::set<char> quad_wide = { 'N', 'X' }; // rules with 3 single-character operands
+    // Static lookup table for rule widths (0=unknown, 1=single, 2=double, 3=triple, 4=quad)
+    // Initialized once, provides O(1) lookup instead of O(log n) std::set lookups per call.
+    static const std::array<int, 256> rule_width = [] {
+        std::array<int, 256> tbl{};
+        auto set = [&tbl](int w, const char* chars) {
+            for (const char* p = chars; *p; ++p) tbl[static_cast<unsigned char>(*p)] = w;
+        };
+        set(1, ":lucCtRdf{}[]kKqESaM46QhH");
+        set(2, "TpDZz$^<>_'!/@-+yYLR.,e()");
+        set(3, "sxOoi*3=%Bv");
+        set(4, "NX");
+        return tbl;
+    }();
     std::string formatted_rule;
     int offset;
     char baseRule;
@@ -137,12 +151,12 @@ std::string convert_from_hashcat(unsigned long line_counter, std::string rule) {
             offset += 1;
 
             // check if the rule is 1 character wide
-        else if (single_wide.count(baseRule)) {
+        else if (rule_width[static_cast<unsigned char>(baseRule)] == 1) {
             formatted_rule += rule.substr(offset, 1) + '\t';
             offset += 1;
         }
             // check if the rule is 2 characters wide
-        else if (double_wide.count(baseRule)) {
+        else if (rule_width[static_cast<unsigned char>(baseRule)] == 2) {
             // check for hex notation
             if (rule.substr(offset + 1, 2) == "\\x") {
                 formatted_rule += rule.substr(offset, 5) + '\t';
@@ -154,7 +168,7 @@ std::string convert_from_hashcat(unsigned long line_counter, std::string rule) {
             }
         }
             // check if the rule is 3 characters wide
-        else if (triple_wide.count(baseRule)) {
+        else if (rule_width[static_cast<unsigned char>(baseRule)] == 3) {
             // check for hex notation
 
             if (rule.length() >= (offset+9) && (rule.substr(offset + 1, 2) == "\\x" && rule.substr(offset + 5, 2) == "\\x")) {
@@ -171,7 +185,7 @@ std::string convert_from_hashcat(unsigned long line_counter, std::string rule) {
             }
         }
             // check if the rule is 4 characters wide (3 operands, each a char or \xHH escape)
-        else if (quad_wide.count(baseRule)) {
+        else if (rule_width[static_cast<unsigned char>(baseRule)] == 4) {
             int width = 1;
             for (int operand = 0; operand < 3; operand++) {
                 width += operand_width(offset + width);
@@ -1639,10 +1653,11 @@ int main(int argc, const char *argv[]) {
 
     if(format_rules) {
         line_counter = 1;
+        size_t comment_idx = 0;
         for(auto& rule_pairs : rule_objects) {
-            while(!ordered_comments.empty() && line_counter == ordered_comments[0].first) { // print comments
-                std::cout << ordered_comments[0].second << std::endl;
-                ordered_comments.erase(ordered_comments.begin());
+            while(comment_idx < ordered_comments.size() && line_counter == ordered_comments[comment_idx].first) { // print comments
+                std::cout << ordered_comments[comment_idx].second << std::endl;
+                comment_idx++;
                 line_counter++;
             }
             for(int i = 0; i < rule_pairs.second.size(); i++) {
@@ -1752,15 +1767,16 @@ int main(int argc, const char *argv[]) {
                 }
 
                 if (progress_counter == 1 || progress_counter % step_counter == 0 || progress_counter == rule_objects.size()) {
-                    std::cerr << "\r" << std::flush;
-                    std::cerr << "[";
+                    std::ostringstream bar_ss;
+                    bar_ss << "\r[";
                     double pos = barWidth * (static_cast<double>(progress_counter) / static_cast<double>(rule_objects.size()));
                     for (int i = 0; i < barWidth; ++i) {
-                        if (i < pos) std::cerr << "=";
-                        else if (i == pos) std::cerr << ">";
-                        else std::cerr << " ";
+                        if (i < pos) bar_ss << "=";
+                        else if (i == pos) bar_ss << ">";
+                        else bar_ss << " ";
                     }
-                    std::cerr << "] " << double(round(static_cast<double>(progress_counter) / static_cast<double>(rule_objects.size()) * 10000) / 100.0) << "% (" << progress_counter << " / " << rule_objects.size() << ")  \r";
+                    bar_ss << "] " << double(round(static_cast<double>(progress_counter) / static_cast<double>(rule_objects.size()) * 10000) / 100.0) << "% (" << progress_counter << " / " << rule_objects.size() << ")  \r";
+                    std::cerr << bar_ss.str();
                     std::cerr.flush();
                 }
 
@@ -1837,16 +1853,17 @@ int main(int argc, const char *argv[]) {
                 }
                 // Progress Bar
                 if (progress_counter % step_counter == 0 || progress_counter == rule_objects.size()) {
-                    std::cerr << "\r" << std::flush;
-                    std::cerr << "[";
+                    std::ostringstream bar_ss;
+                    bar_ss << "\r[";
                     double pos = barWidth * (static_cast<double>(progress_counter) / static_cast<double>(rule_objects.size()));
                     for (int i = 0; i < barWidth; ++i) {
-                        if (i < pos) std::cerr << "=";
-                        else if (i == pos) std::cerr << ">";
-                        else std::cerr << " ";
+                        if (i < pos) bar_ss << "=";
+                        else if (i == pos) bar_ss << ">";
+                        else bar_ss << " ";
                     }
-                    std::cerr << "] " << double(round(static_cast<double>(progress_counter) / static_cast<double>(rule_objects.size()) * 10000) / 100.0)
+                    bar_ss << "] " << double(round(static_cast<double>(progress_counter) / static_cast<double>(rule_objects.size()) * 10000) / 100.0)
                               << "% (" << progress_counter << " / " << rule_objects.size() << ") \r";
+                    std::cerr << bar_ss.str();
                     std::cerr.flush();
                 }
                 if(rule_set_pair.second.size() > 19) {
@@ -2024,15 +2041,16 @@ int main(int argc, const char *argv[]) {
                 }
                 // Progress Bar
                 if (progress_counter % step_counter == 0 || progress_counter == rule_objects.size()) {
-                    std::cerr << '\r' << std::flush;
-                    std::cerr << "[";
+                    std::ostringstream bar_ss;
+                    bar_ss << '\r' << "[";
                     double pos = barWidth * (static_cast<double>(progress_counter) / static_cast<double>(rule_objects.size()));
                     for (int i = 0; i < barWidth; ++i) {
-                        if (i < pos) std::cerr << "=";
-                        else if (i == pos) std::cerr << ">";
-                        else std::cerr << " ";
+                        if (i < pos) bar_ss << "=";
+                        else if (i == pos) bar_ss << ">";
+                        else bar_ss << " ";
                     }
-                    std::cerr << "] " << double(round(static_cast<double>(progress_counter) / static_cast<double>(rule_objects.size()) * 10000) / 100.0) << "% (" << progress_counter << " / " << rule_objects.size() << ")  \r";
+                    bar_ss << "] " << double(round(static_cast<double>(progress_counter) / static_cast<double>(rule_objects.size()) * 10000) / 100.0) << "% (" << progress_counter << " / " << rule_objects.size() << ")  \r";
+                    std::cerr << bar_ss.str();
                     std::cerr.flush();
                 }
 
@@ -2134,15 +2152,16 @@ int main(int argc, const char *argv[]) {
                 }
                 // Progress Bar
                 if (progress_counter % 10 == 0 || progress_counter == rule_objects.size()) {
-                    std::cerr << "\r" << std::flush;
-                    std::cerr << "[";
+                    std::ostringstream bar_ss;
+                    bar_ss << "\r[";
                     double pos = barWidth * (static_cast<double>(progress_counter) / static_cast<double>(rule_objects.size()));
                     for (int i = 0; i < barWidth; ++i) {
-                        if (i < pos) std::cerr << "=";
-                        else if (i == pos) std::cerr << ">";
-                        else std::cerr << " ";
+                        if (i < pos) bar_ss << "=";
+                        else if (i == pos) bar_ss << ">";
+                        else bar_ss << " ";
                     }
-                    std::cerr << "] " << double(round(static_cast<double>(progress_counter) / static_cast<double>(rule_objects.size()) * 10000) / 100.0) << "% (" << progress_counter << " / " << rule_objects.size() << ")\r";
+                    bar_ss << "] " << double(round(static_cast<double>(progress_counter) / static_cast<double>(rule_objects.size()) * 10000) / 100.0) << "% (" << progress_counter << " / " << rule_objects.size() << ")\r";
+                    std::cerr << bar_ss.str();
                     std::cerr.flush();
                 }
 
@@ -2242,10 +2261,11 @@ int main(int argc, const char *argv[]) {
 
 
         line_counter = 1;
+        size_t comment_idx = 0;
         for(auto& rule_pairs : rule_objects) {
-            while(!ordered_comments.empty() && line_counter == ordered_comments[0].first) { // print comments
-                std::cout << ordered_comments[0].second << std::endl;
-                ordered_comments.erase(ordered_comments.begin());
+            while(comment_idx < ordered_comments.size() && line_counter == ordered_comments[comment_idx].first) { // print comments
+                std::cout << ordered_comments[comment_idx].second << std::endl;
+                comment_idx++;
                 line_counter++;
             }
             for(int i = 0; i < rule_pairs.second.size(); i++) {
