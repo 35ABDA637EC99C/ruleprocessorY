@@ -125,7 +125,7 @@ std::string convert_from_hashcat(unsigned long line_counter, std::string rule) {
         auto set = [&tbl](int w, const char* chars) {
             for (const char* p = chars; *p; ++p) tbl[static_cast<unsigned char>(*p)] = w;
         };
-        set(1, ":lucCtRdf{}[]kKqESaM46QhH");
+        set(1, ":lucCtrdf{}[]kKqESaM46QhH");
         set(2, "TpDZz$^<>_'!/@-+yYLR.,e()");
         set(3, "sxOoi*3=%Bv");
         set(4, "NX");
@@ -1431,29 +1431,6 @@ int main(int argc, const char *argv[]) {
                 continue;
             }
         }
-        std::string unescaped_line;
-        // Unescape
-        // Parse escaped hex chars
-        for(int i=0; i < line.size(); i++) {
-            if (i+3 < line.size() && line[i] == '\\' && line[i + 1] == 'x') {
-                if (isxdigit(line[i + 2]) && isxdigit(line[i + 3])) {
-                    int hi = int(line[i + 2]) - 48;
-                    if (hi > 10) hi -= 7;
-                    if (hi > 15) hi -= 32;
-
-                    int low = int(line[i + 3]) - 48;
-                    if (low > 10) low -= 7;
-                    if (low > 15) low -= 32;
-
-                    int value = ((int) hi) * 16 + (int)low;
-                    unescaped_line += std::string(1, char(value));
-                    i+=2;
-                }
-            } else {
-                unescaped_line += line[i];
-            }
-        }
-
         std::vector<Rule> rule_set;
         std::vector<std::string> raw_rules;
         if(hashcat_input) {
@@ -1475,21 +1452,19 @@ int main(int argc, const char *argv[]) {
 
             if(Rule::rule_identify(raw_rule[0]) == 1) {
                 rule = raw_rule[0];
-                Rule single_rule(static_cast<char>(rule), "", "");
-                rule_set.push_back(single_rule);
+                rule_set.emplace_back(static_cast<char>(rule), "", "");
                 continue;
             }
 
             if(Rule::rule_identify(raw_rule[0]) == 2 && raw_rule.size() >= 2) {
                 rule = raw_rule[0];
                 rule_value = raw_rule.substr(1, raw_rule.size());
-                Rule single_rule(static_cast<char>(rule), rule_value, "");
-                rule_set.push_back(single_rule);
+                rule_set.emplace_back(static_cast<char>(rule), rule_value, "");
                 continue;
             }
 
             if(raw_rule == "S") { // bare 'S' = hashcat 8.0.0 shift-case (unary); 'SXY' below = replace first occurrence
-                rule_set.push_back(Rule('S', "", ""));
+                rule_set.emplace_back('S', "", "");
                 continue;
             }
 
@@ -1506,11 +1481,9 @@ int main(int argc, const char *argv[]) {
 
                     rule_value = raw_rule_parts[1];
                     rule_value_2 = (raw_rule_parts.size() == 2) ? "" : raw_rule_parts[2];
-                    Rule single_rule(static_cast<char>(rule), rule_value, rule_value_2);
-                    rule_set.push_back(single_rule);
+                    rule_set.emplace_back(static_cast<char>(rule), rule_value, rule_value_2);
                 } else {
-                    Rule single_rule(static_cast<char>(rule), rule_value, rule_value_2);
-                    rule_set.push_back(single_rule);
+                    rule_set.emplace_back(static_cast<char>(rule), rule_value, rule_value_2);
                 }
                 continue;
             }
@@ -1518,15 +1491,13 @@ int main(int argc, const char *argv[]) {
             is_valid = false;
             break;
         }
-        good_rule_objects.reserve(rule_objects.size()); // Reserve memory
 
         for(const auto& rule : rule_set) { // if marked as invalid in the building process
             if(rule.invalid_rule) is_valid = false;
         }
 
         if(!rule_set.empty() && is_valid) { // don't push empty rulesets
-            std::pair<unsigned long, std::vector<Rule>> rule_with_line_number {line_counter, rule_set};
-            rule_objects.push_back(rule_with_line_number);
+            rule_objects.emplace_back(line_counter, std::move(rule_set));
         }
         if(!is_valid) {
             fprintf(stderr, "Invalid Rule [%lu]: \"%s\"\n", line_counter, line.c_str());
@@ -1550,29 +1521,6 @@ int main(int argc, const char *argv[]) {
             if(hashcat_input) {
                 line = convert_from_hashcat(line_counter, line);
             }
-            std::string unescaped_line;
-            // Unescape
-            // Parse escaped hex chars
-            for(int i=0; i < line.size(); i++) {
-                if (i+3 < line.size() && line[i] == '\\' && line[i + 1] == 'x') {
-                    if (isxdigit(line[i + 2]) && isxdigit(line[i + 3])) {
-                        int hi = int(line[i + 2]) - 48;
-                        if (hi > 10) hi -= 7;
-                        if (hi > 15) hi -= 32;
-
-                        int low = int(line[i + 3]) - 48;
-                        if (low > 10) low -= 7;
-                        if (low > 15) low -= 32;
-
-                        int value = ((int) hi) * 16 + (int)low;
-                        unescaped_line += std::string(1, char(value));
-                        i+=2;
-                    }
-                } else {
-                    unescaped_line += line[i];
-                }
-            }
-
             std::vector<Rule> rule_set;
             std::vector<std::string> raw_rules = split(line, delimiter);
             bool is_valid = true;
@@ -1589,21 +1537,19 @@ int main(int argc, const char *argv[]) {
 
                 if(Rule::rule_identify(raw_rule[0]) == 1) {
                     rule = raw_rule[0];
-                    Rule single_rule(static_cast<char>(rule), "", "");
-                    rule_set.push_back(single_rule);
+                    rule_set.emplace_back(static_cast<char>(rule), "", "");
                     continue;
                 }
 
                 if(Rule::rule_identify(raw_rule[0]) == 2 && raw_rule.size() >= 2) {
                     rule = raw_rule[0];
                     rule_value = raw_rule.substr(1, raw_rule.size());
-                    Rule single_rule(static_cast<char>(rule), rule_value, "");
-                    rule_set.push_back(single_rule);
+                    rule_set.emplace_back(static_cast<char>(rule), rule_value, "");
                     continue;
                 }
 
                 if(raw_rule == "S") { // bare 'S' = hashcat 8.0.0 shift-case (unary); 'SXY' below = replace first occurrence
-                    rule_set.push_back(Rule('S', "", ""));
+                    rule_set.emplace_back('S', "", "");
                     continue;
                 }
 
@@ -1621,11 +1567,9 @@ int main(int argc, const char *argv[]) {
 
                         rule_value = raw_rule_parts[1];
                         rule_value_2 = raw_rule_parts[2];
-                        Rule single_rule(static_cast<char>(rule), rule_value, rule_value_2);
-                        rule_set.push_back(single_rule);
+                        rule_set.emplace_back(static_cast<char>(rule), rule_value, rule_value_2);
                     } else {
-                        Rule single_rule(static_cast<char>(rule), rule_value, rule_value_2);
-                        rule_set.push_back(single_rule);
+                        rule_set.emplace_back(static_cast<char>(rule), rule_value, rule_value_2);
                     }
                     continue;
                 }
@@ -1638,8 +1582,7 @@ int main(int argc, const char *argv[]) {
             }
 
             if(!rule_set.empty() && is_valid) { // don't push empty rulesets
-                std::pair<unsigned long, std::vector<Rule>> rule_with_line_number {line_counter, rule_set};
-                compare_rule_objects.push_back(rule_with_line_number);
+                compare_rule_objects.emplace_back(line_counter, std::move(rule_set));
             }
             if(!is_valid) {
                 if(line[0] != '#') {
